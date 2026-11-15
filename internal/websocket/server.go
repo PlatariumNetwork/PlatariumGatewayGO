@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"platarium-gateway-go/internal/blockchain"
+	"platarium-gateway-go/internal/blocks"
 	"platarium-gateway-go/internal/contacteconomy"
 	"platarium-gateway-go/internal/nodes"
 
@@ -49,6 +50,7 @@ type Server struct {
 	server         *http.Server
 	messageHandler func(map[string]interface{}) // Handler for incoming peer messages
 	contactEconomy *contacteconomy.Store
+	blockBook      *blocks.Book
 	// proveOwnership verifies wallet control for sensitive WS protocol actions.
 	proveOwnership func(address, signature, mnemonic, alphanumeric, pubMain string) error
 	// Sliding window of group_protocol sends (sender → unix timestamps).
@@ -122,6 +124,13 @@ func NewServer(port int, bc *blockchain.Blockchain, nm *nodes.NodesManager) *Ser
 func (s *Server) SetContactEconomy(store *contacteconomy.Store) {
 	s.mu.Lock()
 	s.contactEconomy = store
+	s.mu.Unlock()
+}
+
+// SetBlocks attaches the personal block list used to refuse a sender's own messages.
+func (s *Server) SetBlocks(book *blocks.Book) {
+	s.mu.Lock()
+	s.blockBook = book
 	s.mu.Unlock()
 }
 

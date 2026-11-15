@@ -412,6 +412,15 @@ func (s *Server) handleDirectMessage(sender *Client, data map[string]interface{}
 		return
 	}
 
+	s.mu.RLock()
+	blockBook := s.blockBook
+	s.mu.RUnlock()
+	if blockBook != nil && blockBook.OutgoingBlocked(from, to) {
+		log.Printf("[MESSAGE] Blocked send %s -> %s", from, to)
+		writeErr("blocked")
+		return
+	}
+
 	if groupProtocol && !s.allowGroupProtocolSend(from, time.Now().Unix()) {
 		log.Printf("[MESSAGE] Group protocol rate-limited: %s -> %s", from, to)
 		writeErr("group_protocol_rate_limited")

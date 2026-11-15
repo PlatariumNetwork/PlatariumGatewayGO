@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"platarium-gateway-go/internal/blockchain"
+	"platarium-gateway-go/internal/blocks"
 	"platarium-gateway-go/internal/channelidentity"
 	"platarium-gateway-go/internal/contacteconomy"
 	"platarium-gateway-go/internal/core"
@@ -28,7 +29,9 @@ import (
 	"platarium-gateway-go/internal/nodes"
 	"platarium-gateway-go/internal/ratelimit"
 	"platarium-gateway-go/internal/rating"
+	"platarium-gateway-go/internal/reports"
 	"platarium-gateway-go/internal/rewards"
+	"platarium-gateway-go/internal/volunteers"
 	"platarium-gateway-go/internal/websocket"
 
 	"github.com/gorilla/mux"
@@ -90,6 +93,9 @@ type Handler struct {
 
 	contactEconomy  *contacteconomy.Store
 	contactRate     *ratelimit.Limiter
+	volunteerRoster *volunteers.Roster
+	reportBook      *reports.Book
+	blockBook       *blocks.Book
 	dealBook        *deals.Book
 	dealStateFile   string
 	channelIdentity *channelidentity.Store
@@ -203,6 +209,7 @@ func NewHandler(bc *blockchain.Blockchain, nm *nodes.NodesManager, ws *websocket
 	}
 	h.faucetAmountPLP = faucetAmountFromEnv()
 	ensureContactEconomy(h)
+	ensureBlocks(h)
 	ensureChannelIdentity(h)
 	h.contactRate = ratelimit.New(40, time.Minute)
 	h.RegisterVoteCallbacks()
