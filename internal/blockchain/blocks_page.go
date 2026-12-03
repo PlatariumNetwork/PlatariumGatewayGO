@@ -1,5 +1,7 @@
 package blockchain
 
+import "sort"
+
 // BlockPageQuery selects a bounded slice of block history.
 // Full returns every record. Otherwise limit defaults to 50 and page is 1-based.
 type BlockPageQuery struct {
@@ -24,13 +26,9 @@ func PageBlocks(blocks []BlockRecord, q BlockPageQuery) []BlockRecord {
 		}
 		filtered = append(filtered, b)
 	}
-	for i := 1; i < len(filtered); i++ {
-		j := i
-		for j > 0 && filtered[j].BlockNumber > filtered[j-1].BlockNumber {
-			filtered[j], filtered[j-1] = filtered[j-1], filtered[j]
-			j--
-		}
-	}
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].BlockNumber > filtered[j].BlockNumber
+	})
 	if q.Full {
 		return filtered
 	}

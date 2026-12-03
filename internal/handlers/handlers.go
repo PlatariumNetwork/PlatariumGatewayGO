@@ -1148,15 +1148,9 @@ func (h *Handler) GetDetailedStatus(w http.ResponseWriter, r *http.Request) {
 		components["P2P"] = "not_ok"
 	}
 
-	// Check Balance system (check if blockchain is initialized)
-	if h.blockchain != nil {
-		if _, err := h.blockchain.GetBalance("test"); err == nil {
-			components["Balance"] = "ok"
-		} else if h.blockchain.Ledger() != nil {
-			components["Balance"] = "ok"
-		} else {
-			components["Balance"] = "not_ok"
-		}
+	// The ledger being open is enough. Querying a dummy address made /rpc/status wait on Core.
+	if h.blockchain != nil && h.blockchain.Ledger() != nil {
+		components["Balance"] = "ok"
 	} else {
 		components["Balance"] = "not_ok"
 	}
@@ -2186,7 +2180,13 @@ func transactionsUseConfirmedDefault(q url.Values) bool {
 }
 
 func (h *Handler) GetBlockHistory(w http.ResponseWriter, r *http.Request) {
-	blocks := blockchain.PageBlocks(h.blockchain.GetBlockHistory(), blockPageFromQuery(r))
+	query := blockPageFromQuery(r)
+	var blocks []blockchain.BlockRecord
+	if query.Full || query.From != nil || query.To != nil {
+		blocks = blockchain.PageBlocks(h.blockchain.GetBlockHistory(), query)
+	} else {
+		blocks = h.blockchain.ListRecentBlocks(query.Limit, query.Page)
+	}
 	jsonResponse(w, http.StatusOK, map[string]interface{}{"blocks": blocks, "count": len(blocks)})
 }
 

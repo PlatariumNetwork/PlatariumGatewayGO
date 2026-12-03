@@ -1581,6 +1581,53 @@ func (bc *Blockchain) ApplyBlockHeader(blockNumber int64, header core.BlockHeade
 	}
 }
 
+// ListRecentBlocks returns the newest blocks without walking the whole chain.
+// Page is 1-based. An in-memory history is used when it is already loaded.
+// Otherwise only the requested slice is read from Rocks, starting at the tip.
+func (bc *Blockchain) ListRecentBlocks(limit, page int) []BlockRecord {
+	if limit <= 0 {
+		limit = DefaultBlockPageLimit
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if page < 1 {
+		page = 1
+	}
+	bc.mu.RLock()
+	mem := append([]BlockRecord(nil), bc.blockHistory...)
+	bc.mu.RUnlock()
+	if len(mem) > 0 {
+		if rocksHead, ok := bc.headBlockNumberFromRocks(); ok {
+			mem = FreezeBlockHistory(mem, rocksHead, true)
+		}
+		return PageBlocks(mem, BlockPageQuery{Limit: limit, Page: page})
+	}
+	if !bc.RocksEnabled() {
+		return []BlockRecord{}
+	}
+	head, ok := bc.headBlockNumberFromRocks()
+	if !ok || head < 1 {
+		return []BlockRecord{}
+	}
+	need := page * limit
+	collected := make([]BlockRecord, 0, need)
+	for n := head; n >= 1 && len(collected) < need; n-- {
+		if block := bc.getBlockFromRocks(n); block != nil {
+			collected = append(collected, *block)
+		}
+	}
+	start := (page - 1) * limit
+	if start >= len(collected) {
+		return []BlockRecord{}
+	}
+	end := start + limit
+	if end > len(collected) {
+		end = len(collected)
+	}
+	return collected[start:end]
+}
+
 // GetBlockHistory returns block records for analytics (with L1/L2 votes when available).
 // When Rocks is SoT, blocks ahead of Rocks head are frozen out of the served tip (#57).
 func (bc *Blockchain) GetBlockHistory() []BlockRecord {
