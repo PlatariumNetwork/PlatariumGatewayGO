@@ -53,11 +53,10 @@ type Book struct {
 	roster   []string
 	height   uint64
 	path     string
-	votes    map[string]map[string]SignedVote
 }
 
 func NewBook() *Book {
-	return &Book{cases: map[string]*cse{}, byEscrow: map[string]string{}, votes: map[string]map[string]SignedVote{}}
+	return &Book{cases: map[string]*cse{}, byEscrow: map[string]string{}}
 }
 
 func OpenBook(path string) *Book {
@@ -76,9 +75,6 @@ func OpenBook(path string) *Book {
 	}
 	b.roster = append([]string(nil), snap.Roster...)
 	b.height = snap.Height
-	for _, v := range snap.Votes {
-		b.putVote(v)
-	}
 	for _, row := range snap.Cases {
 		c := row.toCase()
 		b.cases[c.brief.CaseID] = c
@@ -471,7 +467,6 @@ type persistSnap struct {
 	Roster []string      `json:"roster"`
 	Height uint64        `json:"height"`
 	Cases  []persistCase `json:"cases"`
-	Votes  []SignedVote  `json:"votes,omitempty"`
 }
 
 type persistCase struct {
@@ -536,7 +531,6 @@ func (b *Book) flushLocked() {
 	for _, c := range b.cases {
 		snap.Cases = append(snap.Cases, c.persist())
 	}
-	snap.Votes = b.allVotesLocked()
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return

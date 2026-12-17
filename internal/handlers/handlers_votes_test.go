@@ -47,203 +47,165 @@ func signedDeal(extra map[string]interface{}) map[string]interface{} {
 	return e
 }
 
-func vote(h *Handler, id, who, stage, verdict, sig string) *httptest.ResponseRecorder {
-	body, _ := json.Marshal(map[string]string{"stage": stage, "verdict": verdict, "volunteer": who, "signature": sig})
-	req := httptest.NewRequest(http.MethodPost, "/api/deals/"+id+"/votes", bytes.NewReader(body))
-	req = mux.SetURLVars(req, map[string]string{"id": id})
+func getJSON(t *testing.T, fn http.HandlerFunc, url string, vars map[string]string) map[string]interface{} {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, url, nil)
+	if vars != nil {
+		req = mux.SetURLVars(req, vars)
+	}
 	w := httptest.NewRecorder()
-	h.SubmitDealVote(w, req)
-	return w
-}
-
-func listVotes(h *Handler, id string) map[string]interface{} {
-	req := httptest.NewRequest(http.MethodGet, "/api/deals/"+id+"/votes", nil)
-	req = mux.SetURLVars(req, map[string]string{"id": id})
-	w := httptest.NewRecorder()
-	h.ListDealVotes(w, req)
+	fn(w, req)
 	var out map[string]interface{}
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	out["_status"] = float64(w.Code)
 	return out
 }
 
-func stubVerifier(t *testing.T, accept func(msg map[string]interface{}, sig, pub string) bool) {
-	prev := verifyVoteSignature
-	verifyVoteSignature = func(h *Handler, msg map[string]interface{}, sig, pub string) (bool, error) {
-		return accept(msg, sig, pub), nil
-	}
-	t.Cleanup(func() { verifyVoteSignature = prev })
-}
-
-func TestVoteIsCheckedAgainstTheSeatedPanelAndSignature(t *testing.T) {
-	var seen map[string]interface{}
-	stubVerifier(t, func(msg map[string]interface{}, sig, pub string) bool {
-		seen = msg
-		return sig == "good" && pub == "v1"
+func TestPanelReportsWhatCoreHoldsAndNothingMore(t *testing.T) {
+	d := signedDeal(map[string]interface{}{
+		"terms": coreBytes("ship it"),
+		"casts": []string{
+			"vote:first:v2:not-fulfilled:sigb",
+			"vote:first:v1:fulfilled:siga",
+			"vote:second:w1:fulfilled:old",
+		},
 	})
-	h := &Handler{dealStateFile: writeState(t, signedDeal(nil))}
-
-	if w := vote(h, "deal-1", "v1", "first", "fulfilled", "good"); w.Code != http.StatusOK {
-		t.Fatalf("seated volunteer %d %s", w.Code, w.Body.String())
+	h := &Handler{dealStateFile: writeState(t, d)}
+	got := getJSON(t, h.GetDealPanel, "/api/deals/deal-1/panel", map[string]string{"id": "deal-1"})
+	if got["stage"] != "first" || got["active"] != true || got["terms"] != "ship it" || got["termsHash"] != "th" {
+		t.Fatalf("%v", got)
 	}
-	if seen["domain"] != "platarium-deal-vote-v1" || seen["escrow_id"] != "deal-1" ||
-		seen["stage"] != "first" || seen["terms_hash"] != "th" || seen["verdict"] != "fulfilled" {
-		t.Fatalf("signed message %v", seen)
+	casts := got["casts"].([]interface{})
+	if len(casts) != 2 {
+		t.Fatalf("only the waiting stage's votes: %v", casts)
 	}
-	cases := []struct{ name, who, stage, verdict, sig string }{
-		{"outsider", "mallory", "first", "fulfilled", "good"},
-		{"wrong stage", "v2", "appeal", "fulfilled", "good"},
-		{"bad signature", "v2", "first", "fulfilled", "forged"},
-		{"unknown verdict", "v2", "first", "maybe", "good"},
-		{"changed mind", "v1", "first", "not-fulfilled", "good"},
+	first := casts[0].(map[string]interface{})
+	if first["volunteer"] != "v1" || first["verdict"] != "fulfilled" {
+		t.Fatalf("sorted by volunteer: %v", casts)
 	}
-	for _, c := range cases {
-		if w := vote(h, "deal-1", c.who, c.stage, c.verdict, c.sig); w.Code != http.StatusBadRequest {
-			t.Fatalf("%s: %d %s", c.name, w.Code, w.Body.String())
-		}
-	}
-	if w := vote(h, "deal-1", "v1", "first", "fulfilled", "good"); w.Code != http.StatusOK {
-		t.Fatalf("the same vote again is harmless: %d", w.Code)
-	}
-	if w := vote(h, "nope", "v1", "first", "fulfilled", "good"); w.Code != http.StatusNotFound {
-		t.Fatalf("unknown deal %d", w.Code)
-	}
-}
-
-func TestVotesStayPrivateUntilReleased(t *testing.T) {
-	stubVerifier(t, func(map[string]interface{}, string, string) bool { return true })
-	path := writeState(t, signedDeal(nil))
-	h := &Handler{dealStateFile: path}
-
-	for _, who := range []string{"v1", "v2", "v3"} {
-		if w := vote(h, "deal-1", who, "first", "fulfilled", "sig-"+who); w.Code != http.StatusOK {
-			t.Fatalf("%s %d %s", who, w.Code, w.Body.String())
-		}
-	}
-	got := listVotes(h, "deal-1")
-	if got["released"] != false || len(got["writes"].([]interface{})) != 0 || got["count"].(float64) != 3 {
-		t.Fatalf("three of five inside the window must stay hidden: %v", got)
+	if _, ok := first["signature"]; ok {
+		t.Fatal("signatures stay on chain")
 	}
 
-	for _, who := range []string{"v4", "v5"} {
-		if w := vote(h, "deal-1", who, "first", "not-fulfilled", "sig-"+who); w.Code != http.StatusOK {
-			t.Fatalf("%s %d", who, w.Code)
-		}
-	}
-	got = listVotes(h, "deal-1")
-	writes := got["writes"].([]interface{})
-	if got["released"] != true || len(writes) != 5 {
-		t.Fatalf("a full panel is released: %v", got)
-	}
-	if writes[0] != "vote:first:v1:fulfilled:sig-v1" || writes[4] != "vote:first:v5:not-fulfilled:sig-v5" {
-		t.Fatalf("write format %v", writes)
-	}
-
-	// An ended window releases a partial set too.
-	late := &Handler{dealStateFile: writeState(t, signedDeal(map[string]interface{}{"panel_deadline": 1}))}
-	if w := vote(late, "deal-1", "v1", "first", "fulfilled", "s"); w.Code != http.StatusOK {
-		t.Fatalf("%d", w.Code)
-	}
-	got = listVotes(late, "deal-1")
-	if got["released"] != true || len(got["writes"].([]interface{})) != 1 {
-		t.Fatalf("window over: %v", got)
-	}
-}
-
-func TestOnlyTheWaitingPanelCanVote(t *testing.T) {
-	stubVerifier(t, func(map[string]interface{}, string, string) bool { return true })
-	cases := map[string]map[string]interface{}{
+	for name, patch := range map[string]map[string]interface{}{
 		"legacy deal":     {"signed_verdicts": false},
 		"no complaint":    {"complained": false},
 		"verdict on file": {"pending_outcome": "dispute-fulfilled"},
 		"declared silent": {"panel_no_result": true},
 		"closed":          {"status": "Released"},
-	}
-	for name, patch := range cases {
+	} {
 		h := &Handler{dealStateFile: writeState(t, signedDeal(patch))}
-		if w := vote(h, "deal-1", "v1", "first", "fulfilled", "s"); w.Code != http.StatusBadRequest {
-			t.Fatalf("%s: %d", name, w.Code)
+		got := getJSON(t, h.GetDealPanel, "/", map[string]string{"id": "deal-1"})
+		if got["active"] != false {
+			t.Fatalf("%s: no panel is waiting: %v", name, got)
 		}
 	}
 
-	second := map[string]interface{}{"second_panel": []string{"w1", "w2", "w3", "w4", "w5"}}
-	h := &Handler{dealStateFile: writeState(t, signedDeal(second))}
-	if w := vote(h, "deal-1", "v1", "first", "fulfilled", "s"); w.Code != http.StatusBadRequest {
-		t.Fatalf("first panel after the second was seated: %d", w.Code)
-	}
-	if w := vote(h, "deal-1", "w1", "second", "fulfilled", "s"); w.Code != http.StatusOK {
-		t.Fatalf("second panel: %d %s", w.Code, w.Body.String())
+	second := &Handler{dealStateFile: writeState(t, signedDeal(map[string]interface{}{"second_panel": []string{"w1", "w2", "w3", "w4", "w5"}}))}
+	got = getJSON(t, second.GetDealPanel, "/", map[string]string{"id": "deal-1"})
+	if got["stage"] != "second" || got["secondSeated"] != true {
+		t.Fatalf("second panel replaces the first: %v", got)
 	}
 
-	appeal := map[string]interface{}{
+	appeal := &Handler{dealStateFile: writeState(t, signedDeal(map[string]interface{}{
 		"pending_outcome": "dispute-fulfilled", "appealed": true,
 		"appeal_panel": []string{"a1", "a2", "a3", "a4", "a5"},
+	}))}
+	got = getJSON(t, appeal.GetDealPanel, "/", map[string]string{"id": "deal-1"})
+	if got["stage"] != "appeal" {
+		t.Fatalf("appeal: %v", got)
 	}
-	h = &Handler{dealStateFile: writeState(t, signedDeal(appeal))}
-	if w := vote(h, "deal-1", "a1", "appeal", "not-fulfilled", "s"); w.Code != http.StatusOK {
-		t.Fatalf("appeal panel: %d %s", w.Code, w.Body.String())
-	}
-	if w := vote(h, "deal-1", "v1", "first", "fulfilled", "s"); w.Code != http.StatusBadRequest {
-		t.Fatalf("first panel during appeal: %d", w.Code)
-	}
-}
-
-func TestVoteRefusesSecretMaterialAndVotesSurviveRestart(t *testing.T) {
-	stubVerifier(t, func(map[string]interface{}, string, string) bool { return true })
-	path := writeState(t, signedDeal(nil))
-	h := &Handler{dealStateFile: path}
-	body := `{"stage":"first","verdict":"fulfilled","volunteer":"v1","signature":"s","mnemonic":"x"}`
-	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
-	req = mux.SetURLVars(req, map[string]string{"id": "deal-1"})
-	w := httptest.NewRecorder()
-	h.SubmitDealVote(w, req)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("mnemonic %d", w.Code)
-	}
-
-	if w := vote(h, "deal-1", "v1", "first", "fulfilled", "sig-core:abc"); w.Code != http.StatusOK {
-		t.Fatalf("%d", w.Code)
-	}
-	reopened := &Handler{dealStateFile: path}
-	got := reopened.deals().VotesFor("deal-1", "first", []string{"v1"})
-	if len(got) != 1 || got[0].Signature != "abc" {
-		t.Fatalf("restart lost the vote or kept the transport prefix: %+v", got)
+	if got := getJSON(t, h.GetDealPanel, "/", map[string]string{"id": "nope"}); got["_status"] != float64(404) {
+		t.Fatalf("unknown deal %v", got)
 	}
 }
 
-func TestPanelAssignmentAndRosterFromCoreState(t *testing.T) {
+func TestAssignedDealsShowTermsOnlyAndWhatTheVolunteerAlreadyCast(t *testing.T) {
+	d := signedDeal(map[string]interface{}{
+		"terms": coreBytes("ship it"),
+		"casts": []string{"vote:first:v1:fulfilled:siga"},
+	})
+	h := &Handler{dealStateFile: writeState(t, d)}
+	v1 := getJSON(t, h.ListAssignedDeals, "/api/deals/assigned?address=v1", nil)
+	v2 := getJSON(t, h.ListAssignedDeals, "/api/deals/assigned?address=v2", nil)
+	row := v1["deals"].([]interface{})[0].(map[string]interface{})
+	if row["voted"] != "fulfilled" || row["terms"] != "ship it" || row["stage"] != "first" {
+		t.Fatalf("%v", row)
+	}
+	if v2["deals"].([]interface{})[0].(map[string]interface{})["voted"] != "" {
+		t.Fatalf("v2 has not voted: %v", v2)
+	}
+	for _, banned := range []string{"creator", "beneficiary", "node", "amount", "alice", "bob"} {
+		if strings.Contains(strings.ToLower(mustJSON(row)), banned) {
+			t.Fatalf("a volunteer must not see %q: %v", banned, row)
+		}
+	}
+	if got := getJSON(t, h.ListAssignedDeals, "/api/deals/assigned?address=alice", nil); len(got["deals"].([]interface{})) != 0 {
+		t.Fatalf("a party is never assigned: %v", got)
+	}
+	if got := getJSON(t, h.ListAssignedDeals, "/api/deals/assigned", nil); got["_status"] != float64(400) {
+		t.Fatalf("address is required: %v", got)
+	}
+}
+
+// coreBytes encodes bytes the way Core's serde does: a JSON array of numbers.
+func coreBytes(s string) []int {
+	out := make([]int, 0, len(s))
+	for _, b := range []byte(s) {
+		out = append(out, int(b))
+	}
+	return out
+}
+
+func mustJSON(v interface{}) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestRosterListsBondsWithMaturityAndWhatIsLeft(t *testing.T) {
+	now := uint64(time.Now().Unix())
+	bond := func(who string, amount, created uint64, status string) map[string]interface{} {
+		return map[string]interface{}{
+			"escrow_id": "volunteer-bond:" + who + ":1", "creator": who, "purpose": "volunteer",
+			"status": status, "amount": amount, "created_at": created,
+		}
+	}
 	path := writeState(t,
-		signedDeal(nil),
-		map[string]interface{}{"escrow_id": "volunteer-bond:v1:1", "creator": "v1", "purpose": "volunteer", "status": "Locked"},
-		map[string]interface{}{"escrow_id": "volunteer-bond:v9:1", "creator": "v9", "purpose": "volunteer", "status": "Released"},
+		bond("old", 100_000_000, now-8*86400, "Locked"),
+		bond("cut", 90_000_000, now-8*86400, "Locked"),
+		bond("tooCut", 40_000_000, now-8*86400, "Locked"),
+		bond("fresh", 100_000_000, now-60, "Locked"),
+		bond("gone", 100_000_000, now-8*86400, "Released"),
 	)
 	h := &Handler{dealStateFile: path}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/deals/assigned?address=v3", nil)
-	w := httptest.NewRecorder()
-	h.ListAssignedDeals(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"escrowId":"deal-1"`) {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
+	got := getJSON(t, h.ListBondedVolunteers, "/api/volunteers/roster", nil)
+	seated := got["volunteers"].([]interface{})
+	if len(seated) != 2 || seated[0] != "cut" || seated[1] != "old" {
+		t.Fatalf("only mature bonds above the minimum seat: %v", seated)
 	}
-	req = httptest.NewRequest(http.MethodGet, "/api/deals/assigned?address=alice", nil)
-	w = httptest.NewRecorder()
-	h.ListAssignedDeals(w, req)
-	if strings.Contains(w.Body.String(), "deal-1") {
-		t.Fatalf("a party is never assigned: %s", w.Body.String())
+	bonds := got["bonds"].([]interface{})
+	if len(bonds) != 4 {
+		t.Fatalf("every live bond is listed, released ones are not: %v", bonds)
 	}
-
-	req = httptest.NewRequest(http.MethodGet, "/api/volunteers/roster", nil)
-	w = httptest.NewRecorder()
-	h.ListBondedVolunteers(w, req)
-	if !strings.Contains(w.Body.String(), `["v1"]`) {
-		t.Fatalf("only live bonds count: %s", w.Body.String())
+	byAddr := map[string]map[string]interface{}{}
+	for _, b := range bonds {
+		m := b.(map[string]interface{})
+		byAddr[m["address"].(string)] = m
 	}
-
-	req = httptest.NewRequest(http.MethodGet, "/api/deals/deal-1/panel", nil)
-	req = mux.SetURLVars(req, map[string]string{"id": "deal-1"})
-	w = httptest.NewRecorder()
-	h.GetDealPanel(w, req)
-	if !strings.Contains(w.Body.String(), `"stage":"first"`) || !strings.Contains(w.Body.String(), `"termsHash":"th"`) {
-		t.Fatalf("%s", w.Body.String())
+	if byAddr["cut"]["amount"] != float64(90_000_000) || byAddr["cut"]["escrowId"] != "volunteer-bond:cut:1" {
+		t.Fatalf("unbond must name what is left: %v", byAddr["cut"])
+	}
+	if byAddr["fresh"]["seats"] != false || byAddr["fresh"]["seatsAt"] == nil {
+		t.Fatalf("a young bond says when it starts to seat: %v", byAddr["fresh"])
+	}
+	if byAddr["tooCut"]["seats"] != false || byAddr["tooCut"]["seatsAt"] != nil {
+		t.Fatalf("a bond below the minimum never seats: %v", byAddr["tooCut"])
+	}
+	terms := got["terms"].(map[string]interface{})
+	if terms["bondUplp"] != float64(100_000_000) || terms["slashUplp"] != float64(10_000_000) {
+		t.Fatalf("%v", terms)
 	}
 }
 

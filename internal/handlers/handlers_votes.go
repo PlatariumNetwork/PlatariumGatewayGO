@@ -15,20 +15,6 @@ import (
 
 const volunteerBondPrefix = "volunteer-bond:"
 
-// verifyVoteSignature checks a volunteer's signature with their own key. Tests replace it.
-var verifyVoteSignature = func(h *Handler, msg map[string]interface{}, sig, pub string) (bool, error) {
-	if h.rustCore == nil {
-		return false, errCoreUnavailable
-	}
-	return h.rustCore.VerifySignature(msg, sig, pub)
-}
-
-type coreUnavailable struct{}
-
-func (coreUnavailable) Error() string { return "core unavailable" }
-
-var errCoreUnavailable error = coreUnavailable{}
-
 func (h *Handler) panelRows() ([]deals.PanelView, int, string) {
 	path := h.coreStatePath()
 	if path == "" {
@@ -51,7 +37,9 @@ func (h *Handler) dealUsesSignedVerdicts(escrowID string) bool {
 	return ok && row.SignedVerdicts
 }
 
-// GetDealPanel GET /api/deals/{id}/panel: who is seated, for which stage, until when.
+// GetDealPanel GET /api/deals/{id}/panel tells a wallet where a deal's dispute stands:
+// who is seated, for which stage, until when, and which votes Core already holds.
+// Votes are cast with a signed tx straight to Core; the Gateway only reports them.
 func (h *Handler) GetDealPanel(w http.ResponseWriter, r *http.Request) {
 	rows, code, msg := h.panelRows()
 	if code != 0 {
@@ -64,122 +52,34 @@ func (h *Handler) GetDealPanel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stage, panel, active := row.ActiveStage()
-	jsonResponse(w, http.StatusOK, map[string]interface{}{
-		"escrowId":       row.EscrowID,
-		"signedVerdicts": row.SignedVerdicts,
-		"active":         active,
-		"stage":          stage,
-		"panel":          panel,
-		"deadline":       row.PanelDeadline,
-		"termsHash":      row.TermsHash,
-		"phase":          row.Phase,
-	})
-}
-
-// SubmitDealVote POST /api/deals/{id}/votes stores one volunteer's signed verdict.
-// The volunteer signs with their own key; the Gateway cannot make or change a vote.
-func (h *Handler) SubmitDealVote(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Stage        string `json:"stage"`
-		Verdict      string `json:"verdict"`
-		Volunteer    string `json:"volunteer"`
-		Signature    string `json:"signature"`
-		Mnemonic     string `json:"mnemonic"`
-		Alphanumeric string `json:"alphanumeric"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
-		return
-	}
-	if strings.TrimSpace(body.Mnemonic) != "" || strings.TrimSpace(body.Alphanumeric) != "" {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "mnemonic is not accepted"})
-		return
-	}
-	body.Volunteer = strings.TrimSpace(body.Volunteer)
-	body.Signature = strings.TrimPrefix(strings.TrimSpace(body.Signature), "sig-core:")
-	if !deals.ValidVerdict(body.Verdict) || body.Volunteer == "" || body.Signature == "" {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "verdict, volunteer and signature required"})
-		return
-	}
-	rows, code, msg := h.panelRows()
-	if code != 0 {
-		jsonResponse(w, code, map[string]string{"error": msg})
-		return
-	}
-	id := mux.Vars(r)["id"]
-	row, ok := deals.PanelByID(rows, id)
-	if !ok {
-		jsonResponse(w, http.StatusNotFound, map[string]string{"error": "deal not found"})
-		return
-	}
-	stage, panel, active := row.ActiveStage()
-	if !active {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "no panel is waiting for votes"})
-		return
-	}
-	if body.Stage != stage {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "this vote is for another stage"})
-		return
-	}
-	seated := false
-	for _, p := range panel {
-		if p == body.Volunteer {
-			seated = true
-			break
-		}
-	}
-	if !seated {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "volunteer is not on this panel"})
-		return
-	}
-	good, err := verifyVoteSignature(h, deals.VoteMessage(id, stage, row.TermsHash, body.Verdict), body.Signature, body.Volunteer)
-	if err != nil || !good {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid vote signature"})
-		return
-	}
-	vote := deals.SignedVote{EscrowID: id, Stage: stage, Volunteer: body.Volunteer, Verdict: body.Verdict, Signature: body.Signature}
-	if err := h.deals().AddVote(vote); err != nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	jsonResponse(w, http.StatusOK, map[string]interface{}{"ok": true, "stage": stage})
-}
-
-// ListDealVotes GET /api/deals/{id}/votes returns the `writes` entries a party puts into a
-// settle transaction. Nothing is shown before the whole panel has voted or the window ended.
-func (h *Handler) ListDealVotes(w http.ResponseWriter, r *http.Request) {
-	rows, code, msg := h.panelRows()
-	if code != 0 {
-		jsonResponse(w, code, map[string]string{"error": msg})
-		return
-	}
-	id := mux.Vars(r)["id"]
-	row, ok := deals.PanelByID(rows, id)
-	if !ok {
-		jsonResponse(w, http.StatusNotFound, map[string]string{"error": "deal not found"})
-		return
-	}
-	stage, panel, active := row.ActiveStage()
-	if !active {
-		jsonResponse(w, http.StatusOK, map[string]interface{}{"active": false, "released": false, "writes": []string{}})
-		return
-	}
-	votes := h.deals().VotesFor(id, stage, panel)
-	released := deals.VotesReleased(len(votes), len(panel), row.PanelDeadline, uint64(time.Now().Unix()))
-	writes := []string{}
-	if released {
-		for _, v := range votes {
-			writes = append(writes, v.Write())
-		}
+	casts := []deals.Cast{}
+	if active {
+		casts = row.CastsFor(stage)
 	}
 	jsonResponse(w, http.StatusOK, map[string]interface{}{
-		"active":   true,
-		"stage":    stage,
-		"count":    len(votes),
-		"panel":    len(panel),
-		"deadline": row.PanelDeadline,
-		"released": released,
-		"writes":   writes,
+		"escrowId":        row.EscrowID,
+		"signedVerdicts":  row.SignedVerdicts,
+		"status":          row.Status,
+		"phase":           row.Phase,
+		"active":          active,
+		"stage":           stage,
+		"panel":           panel,
+		"casts":           casts,
+		"deadline":        row.PanelDeadline,
+		"termsHash":       row.TermsHash,
+		"terms":           row.TermsText(),
+		"amount":          row.Amount,
+		"creator":         row.Creator,
+		"beneficiary":     row.Beneficiary,
+		"node":            row.Node,
+		"complained":      row.Complained,
+		"appealed":        row.Appealed,
+		"panelNoResult":   row.PanelNoResult,
+		"secondSeated":    len(row.SecondPanel) > 0,
+		"pendingOutcome":  row.PendingOutcome,
+		"pendingDeadline": row.PendingDeadline,
+		"stallDeadline":   row.StallDeadline,
+		"serverTime":      time.Now().Unix(),
 	})
 }
 
@@ -198,24 +98,54 @@ func (h *Handler) ListAssignedDeals(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]interface{}{}
 	for _, row := range deals.AssignedTo(rows, address) {
 		stage, _, _ := row.ActiveStage()
+		voted := ""
+		for _, c := range row.CastsFor(stage) {
+			if c.Volunteer == address {
+				voted = c.Verdict
+			}
+		}
+		// A volunteer sees the terms only: no parties, no amount.
 		out = append(out, map[string]interface{}{
 			"escrowId":  row.EscrowID,
 			"stage":     stage,
 			"deadline":  row.PanelDeadline,
 			"termsHash": row.TermsHash,
+			"terms":     row.TermsText(),
+			"voted":     voted,
 		})
 	}
-	jsonResponse(w, http.StatusOK, map[string]interface{}{"deals": out})
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"deals": out, "serverTime": time.Now().Unix()})
 }
 
-// ListBondedVolunteers GET /api/volunteers/roster reads the on-chain roster from Core state.
+// ListBondedVolunteers GET /api/volunteers/roster reads volunteer bonds from Core state.
+// `volunteers` are the addresses Core would seat now. `bonds` is every live bond, with the
+// id and what is left in it, which is what an unbond has to name.
 func (h *Handler) ListBondedVolunteers(w http.ResponseWriter, r *http.Request) {
 	rows, code, msg := h.panelRows()
 	if code != 0 {
 		jsonResponse(w, code, map[string]string{"error": msg})
 		return
 	}
-	jsonResponse(w, http.StatusOK, map[string]interface{}{"volunteers": deals.VolunteerRoster(rows)})
+	now := uint64(time.Now().Unix())
+	bonds := deals.Bonds(rows, now)
+	seated := []string{}
+	for _, b := range bonds {
+		if b.Seats {
+			seated = append(seated, b.Address)
+		}
+	}
+	jsonResponse(w, http.StatusOK, map[string]interface{}{
+		"volunteers": seated,
+		"bonds":      bonds,
+		"terms": map[string]interface{}{
+			"bondUplp":     deals.VolunteerBondUplp,
+			"minBondUplp":  deals.VolunteerMinBondUplp,
+			"slashUplp":    deals.VolunteerSlashUplp,
+			"maturitySecs": deals.VolunteerMaturity,
+			"voteWindow":   deals.VoteWindow,
+		},
+		"serverTime": now,
+	})
 }
 
 // SubmitVolunteerBond POST /api/volunteers/lock admits a Core-signed bond lock.
@@ -244,8 +174,8 @@ func (h *Handler) admitVolunteerTx(w http.ResponseWriter, r *http.Request, kind 
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := checkVolunteerTx(tx, kind); err != "" {
-		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err})
+	if msg := checkVolunteerTx(tx, kind); msg != "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": msg})
 		return
 	}
 	if err := signedDealAdmit(h, tx); err != nil {

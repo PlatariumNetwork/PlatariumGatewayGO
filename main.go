@@ -278,8 +278,6 @@ func main() {
 	router.HandleFunc("/api/deals/cases/{caseId}/reveal", handler.RevealVolunteer).Methods("POST")
 	router.HandleFunc("/api/deals/assigned", handler.ListAssignedDeals).Methods("GET")
 	router.HandleFunc("/api/deals/{id}/panel", handler.GetDealPanel).Methods("GET")
-	router.HandleFunc("/api/deals/{id}/votes", handler.SubmitDealVote).Methods("POST")
-	router.HandleFunc("/api/deals/{id}/votes", handler.ListDealVotes).Methods("GET")
 	router.HandleFunc("/api/deals/{id}", handler.GetDeal).Methods("GET")
 	router.HandleFunc("/api/volunteers/roster", handler.ListBondedVolunteers).Methods("GET")
 	router.HandleFunc("/api/volunteers/lock", handler.SubmitVolunteerBond).Methods("POST")
