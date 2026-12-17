@@ -151,7 +151,9 @@ func (h *Handler) admitDealSettle(w http.ResponseWriter, r *http.Request, disput
 			return
 		}
 	}
-	if dispute {
+	// Deals that use signed verdicts are judged by Core from the volunteers' own signatures,
+	// so the Gateway's own reveal book plays no part in them.
+	if dispute && !h.dealUsesSignedVerdicts(tx.EscrowID) {
 		panel, ok := h.deals().Panel(body.CaseID)
 		if !ok {
 			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "recorded panel is required"})
