@@ -98,6 +98,10 @@ type Blockchain struct {
 	transactions       map[string]*Transaction
 	mempool            []*Transaction
 	pendingBlock       []*Transaction // L1 collected → awaiting L2 confirmation
+	// pendingClockTS is the block timestamp the proposer chose for pendingBlock (0 = none).
+	// It is the deal clock Core runs the block with, so it must also be the timestamp in
+	// the block header that peers receive.
+	pendingClockTS     int64
 	addressTxs         map[string][]*Transaction
 	lastTx             *Transaction
 	blockCounter       int64
@@ -689,8 +693,15 @@ func (bc *Blockchain) GetPendingBlock() []*Transaction {
 // SetPendingBlock replaces the pending block (used when syncing from L1 proposer so any node can run L2).
 // Also removes those TX from mempool so they are not duplicated.
 func (bc *Blockchain) SetPendingBlock(txs []*Transaction) {
+	bc.SetPendingBlockAt(txs, 0)
+}
+
+// SetPendingBlockAt is SetPendingBlock plus the block timestamp the proposer validated with
+// Core (block_cycle). L2 confirm applies the block with this timestamp as the deal clock.
+func (bc *Blockchain) SetPendingBlockAt(txs []*Transaction, clockTS int64) {
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
+	bc.pendingClockTS = clockTS
 	hashes := make(map[string]bool)
 	bc.pendingBlock = make([]*Transaction, 0, len(txs))
 	for _, tx := range txs {
@@ -724,7 +735,10 @@ func parseFee(fee string) int64 {
 // The state file is snapshotted first so a mid-batch failure can roll back cleanly.
 // On success returns backupPath retained until DurableCommitAfterExplorer / DiscardStateBackup
 // (never remove before Rocks/commit-marker success — #60/#78).
-func (bc *Blockchain) applyConfirmedTransactions(txs []*Transaction) (backupPath string, err error) {
+//
+// clockTS is the block's consensus timestamp (unix seconds). Core uses it as the deal clock:
+// deals past their deadline are closed before the block's txs run. 0 means no clock.
+func (bc *Blockchain) applyConfirmedTransactions(txs []*Transaction, clockTS int64) (backupPath string, err error) {
 	bc.mu.RLock()
 	ledger := bc.ledger
 	explorerOnly := bc.explorerOnlyConfirm
@@ -777,7 +791,7 @@ func (bc *Blockchain) applyConfirmedTransactions(txs []*Transaction) (backupPath
 			coreJSONs = append(coreJSONs, coreJSON)
 		}
 		if useKernel && len(coreJSONs) > 0 {
-			if _, err := ledger.KernelApplyBatch(coreJSONs); err != nil {
+			if _, err := ledger.KernelApplyBatch(coreJSONs, clockTS); err != nil {
 				rollback()
 				return "", fmt.Errorf("kernel apply batch: %w", err)
 			}
@@ -919,6 +933,12 @@ func (bc *Blockchain) L2ConfirmBlock() (moved []*Transaction, block BlockRecord,
 	bc.mu.Lock()
 	pendingCopy := make([]*Transaction, len(bc.pendingBlock))
 	copy(pendingCopy, bc.pendingBlock)
+	// Block time: the proposer's validated timestamp, else this node's clock now. Never a
+	// tx field, which a sender controls.
+	clockTS := bc.pendingClockTS
+	if clockTS <= 0 {
+		clockTS = time.Now().Unix()
+	}
 	pendingFinger := make([]string, 0, len(pendingCopy))
 	for _, tx := range pendingCopy {
 		if tx != nil {
@@ -927,7 +947,7 @@ func (bc *Blockchain) L2ConfirmBlock() (moved []*Transaction, block BlockRecord,
 	}
 	bc.mu.Unlock()
 
-	backupPath, applyErr := bc.applyConfirmedTransactions(pendingCopy)
+	backupPath, applyErr := bc.applyConfirmedTransactions(pendingCopy, clockTS)
 	if applyErr != nil {
 		return nil, BlockRecord{}, "", applyErr
 	}
@@ -996,6 +1016,9 @@ func (bc *Blockchain) L2ConfirmBlock() (moved []*Transaction, block BlockRecord,
 		moved = append(moved, tx)
 	}
 	bc.pendingBlock = bc.pendingBlock[:0]
+	bc.pendingClockTS = 0
+	// The header and every peer use this timestamp, so it must be the one Core ran with.
+	block.Timestamp = clockTS
 	if block.Timestamp == 0 {
 		if bc.lastTx != nil {
 			block.Timestamp = bc.lastTx.Timestamp
@@ -1172,7 +1195,8 @@ func (bc *Blockchain) ConfirmMempoolToChain() (moved []*Transaction, block Block
 	copy(mempoolCopy, bc.mempool)
 	bc.mu.Unlock()
 
-	backupPath, err = bc.applyConfirmedTransactions(mempoolCopy)
+	clockTS := time.Now().Unix()
+	backupPath, err = bc.applyConfirmedTransactions(mempoolCopy, clockTS)
 	if err != nil {
 		return nil, BlockRecord{}, "", err
 	}
@@ -1205,6 +1229,7 @@ func (bc *Blockchain) ConfirmMempoolToChain() (moved []*Transaction, block Block
 		moved = append(moved, tx)
 	}
 	bc.mempool = bc.mempool[:0]
+	block.Timestamp = clockTS
 	if block.Timestamp == 0 {
 		if bc.lastTx != nil {
 			block.Timestamp = bc.lastTx.Timestamp
@@ -1257,7 +1282,7 @@ func (bc *Blockchain) AddConfirmedBlock(block BlockRecord, txs []*Transaction) (
 	}
 	bc.mu.Unlock()
 
-	backupPath, err = bc.applyConfirmedTransactions(txs)
+	backupPath, err = bc.applyConfirmedTransactions(txs, block.Timestamp)
 	if err != nil {
 		return false, "", err
 	}

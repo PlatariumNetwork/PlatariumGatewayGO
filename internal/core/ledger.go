@@ -106,12 +106,12 @@ func (ls *LedgerService) ApplyTx(txJSON string) (*ApplyTxResult, error) {
 }
 
 // KernelApplyBatch runs execute+commit via Core kernel RPC (requires RPC mode).
-func (ls *LedgerService) KernelApplyBatch(coreTxJSONs []string) (*KernelCommitResult, error) {
+func (ls *LedgerService) KernelApplyBatch(coreTxJSONs []string, blockTimestamp int64) (*KernelCommitResult, error) {
 	parallel := true
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("PLATARIUM_KERNEL_PARALLEL"))); v == "0" || v == "false" || v == "no" {
 		parallel = false
 	}
-	return ls.rustCore.KernelApplyBatch(ls.stateFile, "l2-confirm", 0, coreTxJSONs, parallel)
+	return ls.rustCore.KernelApplyBatch(ls.stateFile, "l2-confirm", 0, blockTimestamp, coreTxJSONs, parallel)
 }
 
 // DagOrderDigests proxies to Core ephemeral DAG pack-and-order.

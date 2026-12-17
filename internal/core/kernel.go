@@ -35,6 +35,8 @@ type KernelExecuteBatchParams struct {
 	StateFile    string
 	BatchID      string
 	Height       uint64
+	// Timestamp is the block timestamp, Core's deal clock (0 = none).
+	Timestamp    uint64
 	Transactions []json.RawMessage // Core TX JSON objects
 	Parallel     bool
 }
@@ -62,6 +64,7 @@ func (rc *RustCore) KernelExecuteBatch(p KernelExecuteBatchParams) (*KernelExecu
 		"batch": map[string]interface{}{
 			"batch_id":     batchID,
 			"height":       p.Height,
+			"timestamp":    p.Timestamp,
 			"transactions": txs,
 		},
 	}
@@ -102,7 +105,7 @@ func (rc *RustCore) KernelCommitDiff(stateFile string, diff json.RawMessage) (*K
 }
 
 // KernelApplyBatch atomically execute+commit via Core kernel_apply_batch (C3).
-func (rc *RustCore) KernelApplyBatch(stateFile, batchID string, height uint64, coreTxJSONs []string, parallel bool) (*KernelCommitResult, error) {
+func (rc *RustCore) KernelApplyBatch(stateFile, batchID string, height uint64, blockTimestamp int64, coreTxJSONs []string, parallel bool) (*KernelCommitResult, error) {
 	if rc.rpcClient == nil {
 		return nil, fmt.Errorf("kernel_apply_batch requires PLATARIUM_CORE_MODE=rpc")
 	}
@@ -117,12 +120,18 @@ func (rc *RustCore) KernelApplyBatch(stateFile, batchID string, height uint64, c
 		}
 		txs = append(txs, obj)
 	}
+	// Core's deal clock. 0 (or negative) means "no time": no deadline fires.
+	var ts uint64
+	if blockTimestamp > 0 {
+		ts = uint64(blockTimestamp)
+	}
 	params := map[string]interface{}{
 		"state_file": stateFile,
 		"parallel":   parallel,
 		"batch": map[string]interface{}{
 			"batch_id":     batchID,
 			"height":       height,
+			"timestamp":    ts,
 			"transactions": txs,
 		},
 	}

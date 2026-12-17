@@ -184,12 +184,13 @@ func (h *Handler) autoBlockCollectViaCycle() bool {
 	if prevHash == "" {
 		prevHash = "0"
 	}
+	blockTS := time.Now().Unix()
 	res, err := h.rustCore.BlockCycle(core.BlockCycleParams{
 		StateFile:    ledger.StateFilePath(),
 		MempoolTxs:   snap,
 		BlockNumber:  uint64(h.blockchain.NextBlockNumber()),
 		PreviousHash: prevHash,
-		Timestamp:    time.Now().Unix(),
+		Timestamp:    blockTS,
 		ProducerID:   h.nodesManager.GetNodeID(),
 		// P0: auto_confirm only for explicit solo/testnet shortcut; multi-peer never synthesizes votes.
 		AutoConfirm: allowBlockCycleAutoConfirm(h),
@@ -216,7 +217,7 @@ func (h *Handler) autoBlockCollectViaCycle() bool {
 		logger.Warn("block_cycle hashes not found in mempool")
 		return false
 	}
-	h.blockchain.SetPendingBlock(txs)
+	h.blockchain.SetPendingBlockAt(txs, blockTS)
 	logger.Info("block_cycle pending=%d hashes=%d", len(txs), len(res.ValidHashes))
 	return true
 }
